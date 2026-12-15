@@ -34,7 +34,7 @@ class ReleaseVersionTests(unittest.TestCase):
             for tag in tags:
                 git("tag", tag)
             script_path = root / "compute.sh"
-            script_path.write_text(script, encoding="utf-8")
+            script_path.write_text(script, encoding="utf-8", newline="\n")
             environment = dict(os.environ, RELEASE_TYPE=release_type,
                                GITHUB_REF="refs/heads/main", GITHUB_SHA="fixture",
                                GITHUB_OUTPUT="versions.txt")

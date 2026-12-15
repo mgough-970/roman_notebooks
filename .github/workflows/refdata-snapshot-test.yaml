@@ -3,6 +3,10 @@ name: Test reference-data snapshot (no release)
 on:
   workflow_dispatch:
     inputs:
+      aws_smoke:
+        description: "Upload one tiny synthetic archive to S3 and verify anonymous CloudFront download"
+        type: boolean
+        default: false
       download_pandeia:
         description: "Also download and verify the two real Pandeia archives (no uploads)"
         type: boolean
@@ -48,4 +52,46 @@ jobs:
           python -m shared.refdata_snapshot prepare --repository "$GITHUB_REPOSITORY" --release snapshot-test --packages synphot --output refdata-assets/synphot
           python -m shared.refdata_snapshot verify --lock refdata-assets/synphot/refdata-lock.json --assets refdata-assets/synphot
           cat refdata-assets/synphot/refdata-lock.json
-      # Intentionally no artifact upload, tag push, or release creation.
+
+  aws-smoke:
+    needs: test
+    if: inputs.aws_smoke && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - run: python -m pip install requests pyyaml boto3
+      - name: Authenticate to AWS with GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ vars.REFDATA_AWS_ROLE_ARN }}
+          aws-region: us-east-1
+          role-session-name: refdata-${{ github.run_id }}
+      - name: Publish and verify a synthetic archive only
+        env:
+          BUCKET: ${{ vars.REFDATA_BUCKET }}
+          BASE_URL: ${{ vars.REFDATA_BASE_URL }}
+        run: |
+          set -euo pipefail
+          : "${BUCKET:?Set REFDATA_BUCKET}" "${BASE_URL:?Set REFDATA_BASE_URL}"
+          python - <<'PY'
+          import os
+          import tarfile
+          from unittest.mock import patch
+          from shared import refdata_snapshot as snapshot
+
+          def fixture(url, destination):
+              with tarfile.open(destination, "w") as tar:
+                  tar.addfile(tarfile.TarInfo("smoke.txt"))
+
+          with patch.object(snapshot, "download", fixture):
+              snapshot.prepare("refdata_dependencies.yaml", "refdata-assets",
+                               os.environ["GITHUB_REPOSITORY"], "smoke",
+                               ["pandeia_data"], os.environ["BASE_URL"])
+          PY
+          python -m shared.refdata_snapshot publish --bucket "$BUCKET"
