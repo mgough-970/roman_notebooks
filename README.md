@@ -19,7 +19,7 @@ The notebooks in this repository are designed to work on the Roman Research Nexu
 
 ## Get Support
 
-Reference-data release assets and development overrides are described in
+Reference-data snapshots and development overrides are described in
 [Release reference-data snapshots](markdown/refdata-snapshots.md).
 
 Please refer to the [Roman Documentation (RDox)](https://roman-docs.stsci.edu) website for technical documentation about the Roman Space Telescope.
