@@ -1,5 +1,6 @@
 """Small offline fixtures exercise the same bytes/parts/install path as releases."""
 
+from contextlib import nullcontext
 import copy
 import functools
 import http.server
@@ -168,6 +169,38 @@ class SnapshotTests(unittest.TestCase):
         path.write_text(json.dumps(lock))
         with self.assertRaises(ValueError):
             snapshot.load_lock(path)
+
+    @patch.object(snapshot.time, "sleep")
+    def test_interrupted_download(self, sleep):
+        def interrupted():
+            yield b"abc"
+            raise snapshot.ProtocolError("disconnected")
+
+        def response(status, blocks, tag='"original"'):
+            reply = Mock(status_code=status, headers={"ETag": tag, "Content-Length": "6",
+                                                      "Content-Range": "bytes 3-5/6"})
+            reply.raw.stream.return_value = blocks
+            return nullcontext(reply)
+
+        target = self.root / "download"
+        for status, content, tag in [(206, b"def", '"original"'), (200, b"abcdef", '"new"'),
+                                     (206, b"def", '"wrong"')]:
+            replies = [response(200, interrupted()), response(status, [content], tag)]
+            with patch.object(snapshot.requests, "get", side_effect=replies) as get:
+                if tag == '"wrong"':
+                    with self.assertRaises(ValueError):
+                        snapshot.download("https://example.invalid", target)
+                    continue
+                snapshot.download("https://example.invalid", target)
+                self.assertEqual(target.read_bytes(), b"abcdef")
+                headers = get.call_args.kwargs["headers"]
+                self.assertEqual(headers["Range"], "bytes=3-")
+                self.assertEqual(headers["If-Range"], '"original"')
+
+        with patch.object(snapshot.requests, "get", side_effect=snapshot.requests.Timeout) as get:
+            with self.assertRaises(snapshot.requests.Timeout):
+                snapshot.download("https://example.invalid", target)
+            self.assertEqual(get.call_count, 3)
 
     def test_http_download_preserves_archive_bytes(self):
         handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(self.root))
