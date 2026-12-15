@@ -14,7 +14,7 @@ import tarfile
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import yaml
 
@@ -43,34 +43,38 @@ class SnapshotTests(unittest.TestCase):
                              remote_data={"example": {"url": "https://example.invalid"}})
         self.manifest.write_text(yaml.safe_dump(self.document), encoding="utf-8")
         self.assets = self.root / "assets"
-        self.environment = patch.dict(os.environ)
+        self.environment = patch.object(os, "environ", os.environ.copy())
         self.environment.start()
         self.addCleanup(self.environment.stop)
         for key in ("ROMAN_TEST_DATA", "ROMAN_TEST_OTHER", "ROMAN_REFDATA_MANIFEST"):
             os.environ.pop(key, None)
 
-    def prepare(self, part_size=32):
+    def local_archive(self, lock, url):
+        return next(self.assets / a["name"] for a in snapshot.archives(lock)
+                    if url.endswith(snapshot.object_key(a)))
+
+    def prepare(self):
         with patch.object(snapshot, "download", side_effect=lambda url, target: shutil.copyfile(self.source, target)):
             return snapshot.prepare(self.manifest, self.assets, "mgough-970/roman_notebooks", "2026.1.2",
-                                    part_size=part_size)
+                                    base_url="https://example.cloudfront.net")
 
-    def test_split_verify_install_and_environment(self):
+    def test_cloudfront_verify_install_and_environment(self):
         lock_path = self.prepare()
         lock = snapshot.load_lock(lock_path)
         self.assertEqual(set(lock["install_files"]), {"pandeia_data", "pandeia_psf"})
         archive = lock["install_files"]["pandeia_data"]["archives"][0]
-        self.assertGreater(len(archive["parts"]), 1)
+        self.assertNotIn("parts", archive)
         snapshot.verify(lock_path, self.assets)
         urls = []
 
         def fetch(url, target):
             urls.append(url)
-            shutil.copyfile(self.assets / url.rsplit("/", 1)[-1], target)
+            shutil.copyfile(self.local_archive(lock, url), target)
 
         with patch.object(snapshot, "download", side_effect=fetch):
             result = ndd.install_files(lock_path, verbose=False, packages=["pandeia_data"])
         self.assertEqual((self.root / "installed/fixture/data.txt").read_bytes(), b"reference data" * 50)
-        self.assertTrue(all("/releases/download/2026.1.2/" in url for url in urls))
+        self.assertEqual(urls, [f"https://example.cloudfront.net/sha256/{archive['sha256']}.tar"])
         self.assertFalse(result["ROMAN_TEST_DATA"]["pre_installed"])
         ndd.setup_env(result, dependencies=lock_path, verbose=False)
         self.assertEqual(os.environ["ROMAN_TEST_DATA"], result["ROMAN_TEST_DATA"]["path"])
@@ -80,22 +84,38 @@ class SnapshotTests(unittest.TestCase):
                             ["ROMAN_TEST_DATA"]["pre_installed"])
         self.assertEqual(ndd.get_remote_data("example", lock_path), self.document["remote_data"]["example"])
 
-    def test_unsplit(self):
-        path = self.prepare(part_size=1024**2)
-        snapshot.verify(path, self.assets)
-        archive = snapshot.load_lock(path)["install_files"]["pandeia_data"]["archives"][0]
-        self.assertEqual(len(archive["parts"]), 1)
-        self.assertEqual(archive["name"], archive["parts"][0]["name"])
+    def test_publish_reuses_objects_and_checks_public_bytes(self):
+        path = self.prepare()
+        s3 = Mock()
+        s3.list_objects_v2.return_value = {}
+        key = f"sha256/{snapshot.checksum(self.source)}.tar"
+        with patch.object(snapshot, "download", side_effect=lambda url, target: shutil.copyfile(self.source, target)) as get:
+            snapshot.publish(path, self.assets, "bucket", s3)
+            s3.upload_file.assert_called_once_with(str(self.assets / "refdata-pandeia_data-001.tar"), "bucket", key)
+            self.assertEqual(get.call_count, 1)
+        s3.list_objects_v2.return_value = {"Contents": [{"Key": key}]}
+        with patch.object(snapshot, "download", side_effect=lambda url, target: target.write_bytes(b"bad")):
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                snapshot.publish(path, self.assets, "bucket", s3)
+        s3.upload_file.assert_called_once()
 
-    def test_corrupt_part_rejected_before_extraction_and_cleaned_up(self):
+    def test_large_archive_has_one_key(self):
         path = self.prepare()
         lock = snapshot.load_lock(path)
-        part = lock["install_files"]["pandeia_data"]["archives"][0]["parts"][0]
+        archive = next(snapshot.archives(lock))
+        archive["size"] = 9 * 1024**3
+        path.write_text(json.dumps(lock))
+        self.assertEqual(next(snapshot.archives(snapshot.load_lock(path))), archive)
+
+    def test_corrupt_archive_rejected_before_extraction_and_cleaned_up(self):
+        path = self.prepare()
+        lock = snapshot.load_lock(path)
+        part = lock["install_files"]["pandeia_data"]["archives"][0]
         target = self.assets / part["name"]
         target.write_bytes(b"x" * part["size"])
         with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
             snapshot.verify(path, self.assets)
-        with patch.object(snapshot, "download", side_effect=lambda url, target: shutil.copyfile(self.assets / url.rsplit("/", 1)[-1], target)):
+        with patch.object(snapshot, "download", side_effect=lambda url, target: shutil.copyfile(self.local_archive(lock, url), target)):
             with patch.object(tarfile, "open", side_effect=AssertionError("must not extract")):
                 with self.assertRaises(ValueError):
                     ndd.install_files(path, verbose=False, packages="pandeia_data")
@@ -109,11 +129,11 @@ class SnapshotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             snapshot.verify(path, self.assets)
 
-    def test_missing_part_and_unknown_package(self):
+    def test_missing_archive_and_unknown_package(self):
         path = self.prepare()
         with self.assertRaisesRegex(ValueError, "absent"):
             ndd.install_files(path, packages=["synphot"])
-        next(self.assets.glob("*.part*")).unlink()
+        next(self.assets.glob("*.tar")).unlink()
         with self.assertRaises(FileNotFoundError):
             snapshot.verify(path, self.assets)
 
@@ -137,14 +157,14 @@ class SnapshotTests(unittest.TestCase):
 
     def test_validation_and_stale_output(self):
         with self.assertRaises(ValueError):
-            snapshot.prepare(self.manifest, self.assets, "owner/repo", "test", part_size=2**31)
+            snapshot.prepare(self.manifest, self.assets, "owner/repo", "test", base_url="http://insecure.invalid")
         with self.assertRaises(ValueError):
             snapshot.prepare(self.manifest, self.assets, "owner/repo", "test", packages=["typo"])
         path = self.prepare()
         with self.assertRaises(ValueError):
             self.prepare()
         lock = snapshot.load_lock(path)
-        lock["install_files"]["pandeia_data"]["archives"][0]["parts"][0]["name"] = "../escape"
+        lock["install_files"]["pandeia_data"]["archives"][0]["name"] = "../escape"
         path.write_text(json.dumps(lock))
         with self.assertRaises(ValueError):
             snapshot.load_lock(path)
@@ -164,7 +184,7 @@ class SnapshotTests(unittest.TestCase):
             subprocess.run([
                 sys.executable, "-m", "shared.refdata_snapshot", "prepare",
                 "--manifest", str(self.manifest), "--output", str(self.assets),
-                "--repository", "owner/repo", "--release", "test", "--part-size", "32",
+                "--repository", "owner/repo", "--release", "test",
             ], check=True)
             subprocess.run([
                 sys.executable, "-m", "shared.refdata_snapshot", "verify",
@@ -223,8 +243,8 @@ class SnapshotTests(unittest.TestCase):
         os.environ["ROMAN_REFDATA_MANIFEST"] = str(path)
 
         def fetch(url, target):
-            self.assertIn("/releases/download/next-release/", url)
-            shutil.copyfile(self.assets / url.rsplit("/", 1)[-1], target)
+            self.assertIn("https://snapshot.invalid/sha256/", url)
+            shutil.copyfile(self.local_archive(lock, url), target)
 
         with patch.object(snapshot, "download", side_effect=fetch):
             result = ndd.install_files(packages=packages, verbose=False)
@@ -239,17 +259,33 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual((expected / "fixture.txt").read_text(), package)
             self.assertFalse(result[variable]["pre_installed"])
 
-    def test_reassembly_removes_each_part_before_fetching_the_next(self):
-        path = self.prepare(part_size=32)
-        archive = snapshot.load_lock(path)["install_files"]["pandeia_data"]["archives"][0]
+    def test_legacy_github_split_lock(self):
+        path = self.prepare()
+        lock = snapshot.load_lock(path)
+        lock["schema_version"] = 1
+        del lock["base_url"]
+        del lock["install_files"]["pandeia_psf"]
+        archive = next(snapshot.archives(lock))
+        archive["parts"] = []
+        data = self.source.read_bytes()
+        for name, content in [("first", data[:32]), ("second", data[32:])]:
+            part = self.assets / name
+            part.write_bytes(content)
+            archive["parts"].append(dict(name=name, size=len(content), sha256=snapshot.checksum(part)))
+        path.write_text(json.dumps(lock))
+        snapshot.verify(path, self.assets)
 
-        def fetch(part, target):
+        def fetch(url, target):
+            self.assertIn("/releases/download/2026.1.2/", url)
             self.assertEqual(list(target.parent.iterdir()), [])
-            shutil.copyfile(self.assets / part["name"], target)
+            shutil.copyfile(self.assets / url.rsplit("/", 1)[-1], target)
 
-        destination = self.root / "joined.tar.gz"
-        snapshot.assemble(archive, destination, fetch)
-        self.assertEqual(destination.read_bytes(), self.source.read_bytes())
+        with patch.object(snapshot, "download", side_effect=fetch):
+            ndd.install_files(path, packages=["pandeia_data"], verbose=False)
+        self.assertEqual((self.root / "installed/fixture/data.txt").read_bytes(), b"reference data" * 50)
+        (self.assets / "first").write_bytes(b"x" * 32)
+        with self.assertRaises(ValueError):
+            snapshot.verify(path, self.assets)
 
     def test_synphot_nine_archives_share_one_installation_and_environment(self):
         repository = Path(__file__).resolve().parents[1]
@@ -274,7 +310,7 @@ class SnapshotTests(unittest.TestCase):
         self.manifest.write_text(yaml.safe_dump(document), encoding="utf-8")
         with patch.object(snapshot, "download", side_effect=lambda url, target: shutil.copyfile(sources[url], target)):
             path = snapshot.prepare(self.manifest, self.assets, "owner/repo", "synphot-test",
-                                    packages=["synphot"], part_size=4096)
+                                    packages=["synphot"])
         lock = snapshot.load_lock(path)
         self.assertEqual(len(lock["install_files"]["synphot"]["archives"]), 9)
         snapshot.verify(path, self.assets)
@@ -284,9 +320,9 @@ class SnapshotTests(unittest.TestCase):
         downloads = []
 
         def fetch(url, target):
-            self.assertIn("/releases/download/synphot-test/", url)
+            self.assertIn("https://snapshot.invalid/sha256/", url)
             downloads.append(url)
-            shutil.copyfile(self.assets / url.rsplit("/", 1)[-1], target)
+            shutil.copyfile(self.local_archive(lock, url), target)
 
         with patch.object(snapshot, "download", side_effect=fetch):
             result = ndd.install_files(packages=["synphot"], verbose=False)
@@ -297,7 +333,7 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual((expected / name).read_text(), f"fixture {index}")
         ndd.setup_env(result, verbose=False)
         self.assertEqual(Path(os.environ["PYSYN_CDBS"]), expected)
-        self.assertEqual(len(downloads), sum(len(a["parts"]) for a in lock["install_files"]["synphot"]["archives"]))
+        self.assertEqual(len(downloads), 9)
         with patch.object(snapshot, "download", side_effect=AssertionError("must skip")):
             self.assertTrue(ndd.install_files(packages="synphot", verbose=False)["PYSYN_CDBS"]["pre_installed"])
 

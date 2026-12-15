@@ -124,7 +124,7 @@ def install_files(dependencies=None, verbose=True, packages=None):
                 if package.strip()
             ]
 
-        if manifest.get("schema_version") == 1:
+        if manifest.get("schema_version") in (1, 2):
             missing = set(packages) - install_definitions.keys()
             if missing:
                 raise ValueError(
@@ -167,7 +167,7 @@ def install_files(dependencies=None, verbose=True, packages=None):
         )
         os.makedirs(install_path, exist_ok=True)
 
-        locked = manifest.get("schema_version") == 1
+        locked = manifest.get("schema_version") in (1, 2)
         data_urls = definition["archives"] if locked else definition["data_url"]
         if isinstance(data_urls, str):
             data_urls = [data_urls]
@@ -194,11 +194,7 @@ def install_files(dependencies=None, verbose=True, packages=None):
 
             try:
                 if locked:
-                    snapshot.assemble(
-                        url, temporary_name,
-                        lambda part, target: snapshot.download(
-                            snapshot.release_url(manifest, part["name"]), target),
-                    )
+                    snapshot.fetch_archive(manifest, url, temporary_name)
                 else:
                     snapshot.download(url, temporary_name)
                 with tarfile.open(temporary_name) as tarball:

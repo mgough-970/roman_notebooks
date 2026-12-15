@@ -1,4 +1,4 @@
-"""Prepare and verify release reference-data assets without publishing anything."""
+"""Prepare, verify and publish reference-data snapshots."""
 
 import argparse
 import copy
@@ -16,7 +16,7 @@ import yaml
 
 
 MAX_ASSET_SIZE = 2 * 1024**3 - 1
-DEFAULT_PART_SIZE = 1900 * 1024**2
+LOCAL_BASE = "https://snapshot.invalid"
 CHUNK_SIZE = 1024**2
 
 
@@ -52,15 +52,23 @@ def asset_name(name):
 def load_lock(path):
     with open(path, encoding="utf-8") as source:
         lock = json.load(source)
-    if lock.get("schema_version") != 1 or not lock.get("install_files"):
+    if lock.get("schema_version") not in (1, 2) or not lock.get("install_files"):
         raise ValueError("Unsupported or empty reference-data lock")
     release_url(lock, "validation")
+    if lock["schema_version"] == 2:
+        validate_base(lock["base_url"])
     seen = set()
     for definition in lock["install_files"].values():
         if not definition.get("archives"):
             raise ValueError("Locked dataset has no archives")
         for archive in definition["archives"]:
             asset_name(archive["name"])
+            if lock["schema_version"] == 2:
+                if (archive["name"] in seen or "parts" in archive or archive["size"] <= 0
+                        or not re.fullmatch(r"[a-f0-9]{64}", archive["sha256"])):
+                    raise ValueError("Invalid archive record")
+                seen.add(archive["name"])
+                continue
             records = [archive] + archive["parts"]
             if not archive["parts"] or sum(p["size"] for p in archive["parts"]) != archive["size"]:
                 raise ValueError("Invalid archive parts")
@@ -105,9 +113,27 @@ def assemble(archive, destination, get_part):
         raise
 
 
-def prepare(manifest, output, repository, release, packages=None, part_size=DEFAULT_PART_SIZE):
-    if not 0 < part_size <= MAX_ASSET_SIZE:
-        raise ValueError("Part size must be positive and below 2 GiB")
+def validate_base(url):
+    if not re.fullmatch(r"https://[a-z0-9.-]+", url):
+        raise ValueError("Expected an HTTPS distribution URL without path or trailing slash")
+
+
+def object_key(archive):
+    return f"sha256/{archive['sha256']}.tar"
+
+
+def fetch_archive(lock, archive, destination):
+    if lock["schema_version"] == 1:
+        # Older tagged locks still reference GitHub assets.
+        assemble(archive, destination, lambda part, target: download(
+            release_url(lock, part["name"]), target))
+    else:
+        download(f"{lock['base_url']}/{object_key(archive)}", destination)
+        check_file(Path(destination), archive)
+
+
+def prepare(manifest, output, repository, release, packages=None, base_url=LOCAL_BASE):
+    validate_base(base_url)
     with open(manifest, encoding="utf-8") as source:
         lock = copy.deepcopy(yaml.safe_load(source))
     definitions = lock["install_files"]
@@ -116,7 +142,7 @@ def prepare(manifest, output, repository, release, packages=None, part_size=DEFA
     if unknown:
         raise ValueError(f"Unknown packages: {sorted(unknown)}")
     lock["install_files"] = {name: definitions[name] for name in selected}
-    lock.update(schema_version=1, repository=repository, release=release)
+    lock.update(schema_version=2, base_url=base_url, repository=repository, release=release)
     release_url(lock, "validation")
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
@@ -131,49 +157,58 @@ def prepare(manifest, output, repository, release, packages=None, part_size=DEFA
         for index, url in enumerate(urls, 1):
             name = f"refdata-{package}-{index:03d}.tar"
             print(f"Snapshotting {package} archive {index}/{len(urls)}...", flush=True)
-            with tempfile.TemporaryDirectory(dir=output) as temporary:
-                original = Path(temporary) / name
-                download(url, original)
-                archive = dict(name=name, source_url=url, size=original.stat().st_size,
-                               sha256=checksum(original), parts=[])
-                with original.open("rb") as source:
-                    remaining = archive["size"]
-                    number = 1
-                    while remaining or not archive["parts"]:
-                        part_name = name if archive["size"] <= part_size else f"{name}.part{number:05d}"
-                        path = output / part_name
-                        count = min(remaining, part_size)
-                        with path.open("wb") as target:
-                            left = count
-                            while left:
-                                block = source.read(min(CHUNK_SIZE, left))
-                                target.write(block)
-                                left -= len(block)
-                        archive["parts"].append(dict(name=part_name, size=count, sha256=checksum(path)))
-                        remaining -= count
-                        number += 1
-                definition["archives"].append(archive)
-                print(f"Prepared {archive['size']:,} bytes in {len(archive['parts'])} asset(s)", flush=True)
+            original = output / name
+            download(url, original)
+            definition["archives"].append(dict(
+                name=name, source_url=url, size=original.stat().st_size,
+                sha256=checksum(original)))
     path = output / "refdata-lock.json"
     path.write_text(json.dumps(lock, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     load_lock(path)
     return path
 
 
+def archives(lock):
+    for definition in lock["install_files"].values():
+        yield from definition["archives"]
+
+
 def verify(lock_path, assets):
     lock = load_lock(lock_path)
-    with tempfile.TemporaryDirectory() as temporary:
-        for definition in lock["install_files"].values():
-            for archive in definition["archives"]:
-                def get_part(part, target):
-                    shutil.copyfile(Path(assets) / asset_name(part["name"]), target)
+    for archive in archives(lock):
+        with tempfile.TemporaryDirectory() as temporary:
+            if lock["schema_version"] == 1:
                 destination = Path(temporary) / archive["name"]
-                assemble(archive, destination, get_part)
-                # Catch HTML/error documents returned with HTTP 200 upstream.
-                with tarfile.open(destination) as tarball:
-                    for member in tarball:
-                        pass
-                destination.unlink()
+                assemble(archive, destination, lambda part, target: shutil.copyfile(
+                    Path(assets) / part["name"], target))
+            else:
+                destination = Path(assets) / archive["name"]
+                check_file(destination, archive)
+            # Reject error documents served with HTTP 200.
+            with tarfile.open(destination) as tarball:
+                for member in tarball:
+                    pass
+    return lock
+
+
+def publish(lock_path, assets, bucket, s3):
+    """Upload each unique archive once and verify the anonymous reader path."""
+    lock = verify(lock_path, assets)
+    if lock["schema_version"] != 2 or lock["base_url"] == LOCAL_BASE:
+        raise ValueError("Publication requires a CloudFront snapshot URL")
+    verified = set()
+    for archive in archives(lock):
+        key = object_key(archive)
+        if key in verified:
+            continue
+        existing = s3.list_objects_v2(Bucket=bucket, Prefix=key, MaxKeys=1)
+        if not any(item["Key"] == key for item in existing.get("Contents", [])):
+            print(f"Uploading {key}", flush=True)
+            s3.upload_file(str(Path(assets) / archive["name"]), bucket, key)
+        print(f"Verifying {key} via CloudFront", flush=True)
+        with tempfile.TemporaryDirectory(dir=assets) as temporary:
+            fetch_archive(lock, archive, Path(temporary) / archive["name"])
+        verified.add(key)
 
 
 def main():
@@ -185,13 +220,19 @@ def main():
     snapshot.add_argument("--repository", required=True)
     snapshot.add_argument("--release", required=True)
     snapshot.add_argument("--packages", nargs="+", default=["pandeia_data", "pandeia_psf"])
-    snapshot.add_argument("--part-size", type=int, default=DEFAULT_PART_SIZE)
+    snapshot.add_argument("--base-url", default=LOCAL_BASE)
+    upload = commands.add_parser("publish")
+    upload.add_argument("--bucket", required=True)
+    upload.add_argument("--assets", default="refdata-assets")
     validation = commands.add_parser("verify")
     validation.add_argument("--lock", default="refdata-lock.json")
     validation.add_argument("--assets", default="refdata-assets")
     args = parser.parse_args()
     if args.command == "prepare":
-        prepare(args.manifest, args.output, args.repository, args.release, args.packages, args.part_size)
+        prepare(args.manifest, args.output, args.repository, args.release, args.packages, args.base_url)
+    elif args.command == "publish":
+        import boto3  # Release runners only
+        publish(Path(args.assets) / "refdata-lock.json", args.assets, args.bucket, boto3.client("s3"))
     else:
         verify(args.lock, args.assets)
 
