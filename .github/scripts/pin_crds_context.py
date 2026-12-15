@@ -8,24 +8,28 @@ import sys
 import yaml
 
 
-def edit_context(server):
+def crds_client(server):
     # CRDS reads configuration during import. Run in a dedicated CI process.
     os.environ["CRDS_SERVER_URL"] = server
     os.environ["CRDS_OBSERVATORY"] = "roman"
     from crds.client import api
 
-    return api.get_server_info()["edit_context"]
+    return api
 
 
-def pin(manifest, output, lookup=edit_context):
+def pin(manifest, output, client=crds_client):
     document = yaml.safe_load(Path(manifest).read_text(encoding="utf-8"))
     settings = document["other_variables"]
     if settings["CRDS_OBSERVATORY"] != "roman":
         raise ValueError("Expected Roman CRDS settings")
     requested = settings["CRDS_CONTEXT"]
-    resolved = lookup(settings["CRDS_SERVER_URL"]) if requested == "roman-edit" else requested
+    server = settings["CRDS_SERVER_URL"]
+    api = client(server)
+    resolved = api.get_server_info()["edit_context"] if requested == "roman-edit" else requested
     if not isinstance(resolved, str) or not re.fullmatch(r"roman_[0-9]+\.pmap", resolved):
         raise ValueError(f"Expected a numbered Roman CRDS context, got {resolved!r}")
+    if resolved not in api.list_mappings("roman", resolved):
+        raise ValueError(f"Roman CRDS context {resolved} is unavailable on {server}")
     settings["CRDS_CONTEXT"] = resolved
     Path(output).write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
     print(f"Release CRDS context: {requested} -> {resolved}")
