@@ -9,9 +9,11 @@ import re
 import shutil
 import tarfile
 import tempfile
+import time
 from urllib.parse import quote
 
 import requests
+from urllib3.exceptions import ProtocolError, ReadTimeoutError
 import yaml
 
 
@@ -34,13 +36,55 @@ def check_file(path, record):
 
 
 def download(url, destination):
-    """Stream bytes verbatim; never let HTTP content decoding alter an archive."""
-    with requests.get(url, stream=True, timeout=(10, 300),
-                      headers={"Accept-Encoding": "identity"}) as response:
-        response.raise_for_status()
-        with open(destination, "wb") as output:
-            for block in response.raw.stream(CHUNK_SIZE, decode_content=False):
-                output.write(block)
+    """Stream original bytes. Resume only with a matching strong ETag."""
+    offset = 0
+    etag = None
+    total = None
+    for attempt in range(1, 4):
+        headers = {"Accept-Encoding": "identity"}
+        if offset and etag:
+            headers.update({"Range": f"bytes={offset}-", "If-Range": etag})
+        try:
+            with requests.get(url, stream=True, timeout=(10, 120), headers=headers) as response:
+                response.raise_for_status()
+                if response.status_code == 206:
+                    expected = f"bytes {offset}-{total - 1}/{total}" if total else None
+                    if ("Range" not in headers or response.headers.get("ETag") != etag
+                            or response.headers.get("Content-Range") != expected):
+                        raise ValueError("Unexpected partial archive response")
+                elif response.status_code == 200:
+                    offset = 0
+                    total = int(response.headers.get("Content-Length", 0))
+                    tag = response.headers.get("ETag", "")
+                    etag = tag if total and tag.startswith('"') else None
+                else:
+                    raise ValueError(f"Unexpected download status {response.status_code}")
+                start = last = time.monotonic()
+                initial = offset
+                with open(destination, "ab" if offset else "wb") as output:
+                    for block in response.raw.stream(CHUNK_SIZE, decode_content=False):
+                        output.write(block)
+                        offset += len(block)
+                        now = time.monotonic()
+                        if now - last >= 30:
+                            speed = (offset - initial) / (now - start) / CHUNK_SIZE
+                            print(f"Received {offset:,} of {total or 'unknown'} bytes "
+                                  f"({speed:.2f} MiB/s)", flush=True)
+                            last = now
+                if total and offset != total:
+                    raise ProtocolError("Incomplete archive")
+                return
+        except (requests.ConnectionError, requests.Timeout, requests.HTTPError,
+                ProtocolError, ReadTimeoutError) as exc:
+            if isinstance(exc, requests.HTTPError) and exc.response.status_code not in (
+                    408, 429, 500, 502, 503, 504):
+                raise
+            if attempt == 3:
+                raise
+            action = "resuming" if offset and etag else "restarting"
+            print(f"{type(exc).__name__} after {offset:,} bytes, {action} "
+                  f"(attempt {attempt + 1}/3)", flush=True)
+            time.sleep(2 ** attempt)
 
 
 def asset_name(name):

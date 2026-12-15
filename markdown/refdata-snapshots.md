@@ -104,7 +104,12 @@ the optional real downloads, pushes tags or creates releases.
 ## Release ordering
 
 **Cut release** runs on main. It calculates SemVer and CalVer as before, tests
-the code, authenticates via OIDC in us-east-1 and checks for 30 GiB free.
+the code and checks for 30 GiB free. AWS authentication in us-east-1 runs
+after the upstream downloads so those transfers consume no role session time.
+Downloads report byte counts and average speed about every 30 seconds while
+receiving data. Each file gets up to three attempts on transient failures,
+with a 120-second read timeout. A partial file can resume when the server
+confirms the same strong ETag and byte range. A full response starts over.
 It prepares the archives, checks the local files and tar structure, skips
 existing object keys and uses [Boto3 managed transfers](https://boto3.amazonaws.com/v1/documentation/api/latest/guide/s3.html)
 for new uploads. Each unique object, including reused ones, is downloaded
