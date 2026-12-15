@@ -54,8 +54,10 @@ A failed locked download stops installation without falling back to upstream.
 Before downloading archives, Cut release resolves `roman-edit` using the
 configured Roman CRDS server. A temporary manifest passes the numbered
 `roman_NNNN.pmap` into `other_variables.CRDS_CONTEXT` in the tagged lock.
-An existing numbered Roman context is preserved. A lookup failure, unsupported
-alias or invalid result stops the release. The development YAML stays unchanged.
+An existing numbered Roman context is preserved. In both cases CI checks that
+the server lists the exact mapping before writing the temporary manifest.
+A missing mapping, lookup failure, unsupported alias or invalid result stops
+the release. The development YAML stays unchanged.
 
 This applies to releases built after 2026.1.3. CRDS mappings and calibration
 files still come from CRDS or a local cache. To use the release default, unset
