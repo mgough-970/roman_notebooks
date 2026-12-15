@@ -270,6 +270,12 @@ jobs:
           python -m pip install requests pyyaml boto3
           python -m unittest discover -s tests -v
 
+      - name: Pin Roman CRDS context for this release
+        timeout-minutes: 5
+        run: |
+          python -m pip install crds
+          python .github/scripts/pin_crds_context.py refdata_dependencies.yaml "$RUNNER_TEMP/refdata-release.yaml"
+
       - name: Download reference data and generate lock
         env:
           CALVER: ${{ steps.ver.outputs.calver }}
@@ -279,7 +285,7 @@ jobs:
           set -euo pipefail
           : "${BUCKET:?Set REFDATA_BUCKET}" "${BASE_URL:?Set REFDATA_BASE_URL}"
           python -c 'import shutil; free = shutil.disk_usage(".").free; print(f"Free snapshot disk: {free / 1024**3:.1f} GiB"); assert free >= 30 * 1024**3, "Full Synphot snapshot needs 30 GiB free; choose a larger Linux runner with the REFDATA_RUNNER repository variable"'
-          python -m shared.refdata_snapshot prepare --repository "$GITHUB_REPOSITORY" --release "$CALVER" --base-url "$BASE_URL" --packages pandeia_data pandeia_psf stpsf stips synphot
+          python -m shared.refdata_snapshot prepare --manifest "$RUNNER_TEMP/refdata-release.yaml" --repository "$GITHUB_REPOSITORY" --release "$CALVER" --base-url "$BASE_URL" --packages pandeia_data pandeia_psf stpsf stips synphot
 
       - name: Authenticate to AWS with GitHub OIDC
         uses: aws-actions/configure-aws-credentials@v6.3.2
