@@ -9,6 +9,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
+      - name: Check TLS negotiation and control hosts
+        run: |
+          for host in roman-docs.stsci.edu www.stsci.edu mast.stsci.edu; do
+            echo "$host"
+            curl -sv --max-time 15 --http2 -o /dev/null "https://$host/" 2>&1 | grep -Ei 'connected to|SSL connection|certificate verify|ALPN|> GET|< HTTP|empty reply|curl:|< server:' || true
+          done
+          curl -sv --max-time 15 --http1.1 -o /dev/null https://roman-docs.stsci.edu/ 2>&1 | grep -Ei 'connected to|SSL connection|certificate verify|ALPN|> GET|< HTTP|empty reply|curl:|< server:' || true
       - name: Prepare public documentation links
         run: |
           curl --version
