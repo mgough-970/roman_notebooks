@@ -9,29 +9,32 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
-      - name: Compare curl defaults and each CI header
+      - name: Prepare public documentation links
         run: |
           curl --version
-          python3 -u - <<'PY'
-          import subprocess, time
-          urls = [
-              "https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products#WFIDataLevelsandProducts-Table-L3-SOC-Sci-Arrays",
-              "https://roman-docs.stsci.edu/",
-              "https://roman-docs.stsci.edu/data-handbook/roman-wfi-data-pipelines",
-              "https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products",
-              "https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products/skymap-tessellation",
-              "https://roman-docs.stsci.edu/roman-instruments/the-wide-field-instrument/observing-with-the-wfi/wfi-optical-elements",
-          ]
-          assert len(urls) == 6
-          ua = ["-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/151 Safari/537.36"]
-          accept = ["-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"]
-          variants = [("default", []), ("ua", ua), ("accept", accept), ("both", ua + accept)]
-          for i, url in enumerate(urls):
-              print(url)
-              for name, headers in variants[i % 4:] + variants[:i % 4]:
-                  r = subprocess.run(["curl", "-sS", "--http1.1", "-L", "--max-time", "12",
-                                      "-o", "/dev/null", "-w", "%{http_code} %{size_download} %{content_type}",
-                                      *headers, url], capture_output=True, text=True)
-                  print("RESULT", i, name, r.returncode, r.stdout, r.stderr.strip())
-                  time.sleep(0.6)
-          PY
+          cat > links.md <<'EOF'
+          <https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products#WFIDataLevelsandProducts-Table-L3-SOC-Sci-Arrays>
+          <https://roman-docs.stsci.edu/>
+          <https://roman-docs.stsci.edu/data-handbook/roman-wfi-data-pipelines>
+          <https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products>
+          <https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products/skymap-tessellation>
+          <https://roman-docs.stsci.edu/roman-instruments/the-wide-field-instrument/observing-with-the-wfi/wfi-optical-elements>
+          EOF
+      - name: Default Lychee User-Agent with CI Accept
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8
+        continue-on-error: true
+        with:
+          lycheeVersion: v0.24.2
+          args: >-
+            --no-progress --scheme http --scheme https --method get --header "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" --max-concurrency 16 --host-concurrency 2 --host-request-interval 500ms --max-retries 3 --accept "100..=103,200..=299,403,405" links.md
+          fail: false
+          output: default.md
+      - name: Reproduce MAST settings
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8
+        continue-on-error: true
+        with:
+          lycheeVersion: v0.24.2
+          args: >-
+            --no-progress --scheme http --scheme https --method get --user-agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/151 Safari/537.36" --header "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" --max-concurrency 16 --host-concurrency 2 --host-request-interval 500ms --max-retries 3 --accept "100..=103,200..=299,403,405" links.md
+          fail: false
+          output: control.md
