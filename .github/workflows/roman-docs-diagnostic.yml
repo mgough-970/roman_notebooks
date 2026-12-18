@@ -9,54 +9,29 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
-      - name: Check TLS negotiation and control hosts
-        run: |
-          for host in roman-docs.stsci.edu www.stsci.edu mast.stsci.edu; do
-            echo "$host"
-            curl -sv --max-time 15 --http2 -o /dev/null "https://$host/" 2>&1 | grep -Ei 'connected to|SSL connection|certificate verify|ALPN|> GET|< HTTP|empty reply|curl:|< server:' || true
-          done
-          curl -sv --max-time 15 --http1.1 -o /dev/null https://roman-docs.stsci.edu/ 2>&1 | grep -Ei 'connected to|SSL connection|certificate verify|ALPN|> GET|< HTTP|empty reply|curl:|< server:' || true
-      - name: Prepare public documentation links
+      - name: Compare curl defaults and each CI header
         run: |
           curl --version
-          cat > links.md <<'EOF'
-          <https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products#WFIDataLevelsandProducts-Table-L3-SOC-Sci-Arrays>
-          <https://roman-docs.stsci.edu/>
-          <https://roman-docs.stsci.edu/data-handbook/roman-wfi-data-pipelines>
-          <https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products>
-          <https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products/skymap-tessellation>
-          <https://roman-docs.stsci.edu/roman-instruments/the-wide-field-instrument/observing-with-the-wfi/wfi-optical-elements>
-          EOF
-      - name: Reproduce MAST settings
-        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8
-        continue-on-error: true
-        with:
-          lycheeVersion: v0.24.2
-          args: >-
-            --no-progress --scheme http --scheme https --method get --user-agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/151 Safari/537.36" --header "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" --max-concurrency 16 --host-concurrency 2 --host-request-interval 500ms --max-retries 3 --accept "100..=103,200..=299,403,405" links.md
-          fail: false
-      - name: Compare fresh curl connections and Lychee scheduling
-        if: always()
-        run: |
-          python3 - <<'PY'
-          import concurrent.futures, subprocess, time
-          urls = [s.strip()[1:-1] for s in open('links.md')]
-          def probe(url):
-              cmd = ['curl', '-sS', '-L', '--max-time', '15', mode, '-A', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/151 Safari/537.36', '-H', 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', '-D', '-', '-o', '/dev/null', '-w', 'result code=%{response_code} http=%{http_version} bytes=%{size_download} seconds=%{time_total}', url]
-              r = subprocess.run(cmd, capture_output=True, text=True)
-              lines = [s for s in r.stdout.splitlines() if s.lower().startswith(('http/', 'server:', 'via:', 'retry-after:', 'content-type:', 'x-cache:', 'connection:', 'result '))]
-              print(url, 'exit', r.returncode, *lines, r.stderr.strip(), flush=True)
-          for mode in ['--http1.1', '--http2']:
-              for workers in [1, 2]:
-                  print('CURL', mode, 'workers', workers, flush=True)
-                  with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-                      list(pool.map(probe, urls))
-                  time.sleep(2)
+          python3 -u - <<'PY'
+          import subprocess, time
+          urls = [
+              "https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products#WFIDataLevelsandProducts-Table-L3-SOC-Sci-Arrays",
+              "https://roman-docs.stsci.edu/",
+              "https://roman-docs.stsci.edu/data-handbook/roman-wfi-data-pipelines",
+              "https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products",
+              "https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products/skymap-tessellation",
+              "https://roman-docs.stsci.edu/roman-instruments/the-wide-field-instrument/observing-with-the-wfi/wfi-optical-elements",
+          ]
+          assert len(urls) == 6
+          ua = ["-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/151 Safari/537.36"]
+          accept = ["-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"]
+          variants = [("default", []), ("ua", ua), ("accept", accept), ("both", ua + accept)]
+          for i, url in enumerate(urls):
+              print(url)
+              for name, headers in variants[i % 4:] + variants[:i % 4]:
+                  r = subprocess.run(["curl", "-sS", "--http1.1", "-L", "--max-time", "12",
+                                      "-o", "/dev/null", "-w", "%{http_code} %{size_download} %{content_type}",
+                                      *headers, url], capture_output=True, text=True)
+                  print("RESULT", i, name, r.returncode, r.stdout, r.stderr.strip())
+                  time.sleep(0.6)
           PY
-          export PATH="$RUNNER_TEMP/lychee/bin:$PATH"
-          lychee --version
-          lychee --help | grep -Ei 'http[12]|http-version|keep-alive|tls' || true
-          for n in 1 2; do
-            echo "LYCHEE concurrency $n"
-            lychee -vv --no-progress --scheme http --scheme https --method get --user-agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/151 Safari/537.36" --header "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" --max-concurrency 16 --host-concurrency "$n" --host-request-interval 500ms --max-retries 0 --accept "100..=103,200..=299,403,405" links.md || echo "lychee exit $?"
-          done
