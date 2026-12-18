@@ -1,4 +1,4 @@
-name: Roman docs connection diagnostics
+name: Compare Lychee User-Agents on academic and Roman links
 on:
   push:
     branches: [diagnostic/roman-docs-connections]
@@ -19,6 +19,14 @@ jobs:
           <https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products>
           <https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products/skymap-tessellation>
           <https://roman-docs.stsci.edu/roman-instruments/the-wide-field-instrument/observing-with-the-wfi/wfi-optical-elements>
+          <https://www.aanda.org/>
+          <https://www.aanda.org/articles/aa/abs/2022/01/aa40599-21/aa40599-21.html>
+          <https://academic.oup.com/>
+          <https://academic.oup.com/mnras/article/523/1/474/7178009>
+          <https://www.researchgate.net/>
+          <https://www.researchgate.net/publication/258374353_Resource_Letter_Exo-1_Exoplanets>
+          <https://www.science.org/>
+          <https://www.science.org/doi/10.1126/science.1185402>
           EOF
       - name: Default Lychee User-Agent with CI Accept
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8
@@ -26,15 +34,15 @@ jobs:
         with:
           lycheeVersion: v0.24.2
           args: >-
-            --no-progress --scheme http --scheme https --method get --header "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" --max-concurrency 16 --host-concurrency 2 --host-request-interval 500ms --max-retries 3 --accept "100..=103,200..=299,403,405" links.md
+            -vv --no-progress --scheme http --scheme https --method get --header "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" --max-concurrency 16 --host-concurrency 2 --host-request-interval 500ms --max-retries 3 --accept "100..=103,200..=299" links.md
           fail: false
           output: default.md
-      - name: Reproduce MAST settings
+      - name: Custom User-Agent with CI Accept
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8
         continue-on-error: true
         with:
           lycheeVersion: v0.24.2
           args: >-
-            --no-progress --scheme http --scheme https --method get --user-agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/151 Safari/537.36" --header "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" --max-concurrency 16 --host-concurrency 2 --host-request-interval 500ms --max-retries 3 --accept "100..=103,200..=299,403,405" links.md
+            -vv --no-progress --scheme http --scheme https --method get --user-agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/151 Safari/537.36" --header "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" --max-concurrency 16 --host-concurrency 2 --host-request-interval 500ms --max-retries 3 --accept "100..=103,200..=299" links.md
           fail: false
           output: control.md
