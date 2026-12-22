@@ -145,7 +145,7 @@ jobs:
           # The first release of a new year is always YEAR.1.0.
           # ------------------------------------------------------------
 
-          release_date="$(date -u +%F)"
+          release_date="$(TZ=America/New_York date +%F)"
           year="${release_date%%-*}"
 
           # Previous product release across all calendar years. The metadata

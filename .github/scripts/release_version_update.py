@@ -10,10 +10,13 @@ import copy
 import json
 import re
 import subprocess
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import yaml
+
+RELEASE_ZONE = ZoneInfo("America/New_York")
 
 CALVER_RE = re.compile(r"20\d{2}\.[1-9]\d*\.(?:0|[1-9]\d*)")
 KERNEL_RE = re.compile(
@@ -196,12 +199,17 @@ def previous_commit(root: Path, previous_calver: str) -> str | None:
 def last_edit_date(root: Path, baseline: str | None, path: Path) -> str | None:
     if not baseline or path == TEMPLATE:
         return None
-    timestamp = git(
-        root, "log", "-1", "--format=%cI", f"{baseline}..HEAD", "--", path.as_posix(),
-    ).strip()
-    if not timestamp:
-        return None
-    return datetime.fromisoformat(timestamp).astimezone(timezone.utc).date().isoformat()
+    history = git(
+        root, "log", "--format=%cI%x00%an%x00%ae%x00%cn%x00%ce",
+        f"{baseline}..HEAD", "--", path.as_posix(),
+    )
+    for entry in history.splitlines():
+        timestamp, *identities = entry.split("\0")
+        # GitHub bots use a [bot] suffix. Keep normal GitHub web commits.
+        if any(value.partition("@")[0].lower().endswith("[bot]") for value in identities):
+            continue
+        return datetime.fromisoformat(timestamp).astimezone(RELEASE_ZONE).date().isoformat()
+    return None
 
 
 def tracked_notebooks(root: Path) -> list[Path]:
