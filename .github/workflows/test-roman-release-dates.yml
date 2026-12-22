@@ -1,0 +1,39 @@
+name: Verify Roman release dates
+on:
+  push:
+    branches: [diagnostic/roman-eastern-release-dates]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install 'PyYAML>=6.0.2,<7'
+      - name: Test metadata and Git history
+        run: python -m unittest discover -s .github/scripts/tests -p test_release_version_update.py -v
+      - name: Verify release date boundaries and real notebook metadata
+        run: |
+          grep -F 'TZ=America/New_York date +%F' .github/workflows/release.yaml
+          test "$(TZ=America/New_York date -d '2026-12-12T02:32:32Z' +%F)" = 2026-12-11
+          test "$(TZ=America/New_York date -d '2027-01-01T04:30:00Z' +%F)" = 2026-12-31
+          git ls-files 'notebooks/*.ipynb' 'contributing/notebook_template/notebook_template.ipynb' | wc -l
+          python .github/scripts/release_version_update.py --calver 2026.1.0 --previous-calver 2026.1.0 --release-date 2026-12-22 --check
+          PYTHONPATH=.github/scripts python - <<'PY'
+          from pathlib import Path
+          from release_version_update import last_edit_date, tracked_notebooks
+          root = Path.cwd()
+          paths = tracked_notebooks(root)
+          assert paths
+          for path in paths:
+              assert last_edit_date(root, "2026.1.0^", path) is None, path
+          print(f"Excluded real release bot edits across {len(paths)} notebook files including the template")
+          PY
+          git diff --exit-code
