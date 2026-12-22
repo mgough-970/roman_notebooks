@@ -1,5 +1,6 @@
 """Regression tests for release_version_update.py."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from release_version_update import (  # noqa: E402
     TEMPLATE,
+    last_edit_date,
     plan_updates,
     update_citation,
     update_notebook,
@@ -156,8 +158,9 @@ class RepositoryTests(unittest.TestCase):
         nb["cells"][1]["source"] = ["print('changed')"]
         p.write_text(json.dumps(nb, indent=1), encoding="utf-8")
         git(self.root, "add", ".")
-        git(self.root, "commit", "-m", "Change one notebook", "--date=2026-12-18T12:00:00Z")
-        expected_date = git(self.root, "log", "-1", "--format=%cs").strip()
+        git(self.root, "commit", "-m", "Change one notebook",
+            env=dict(os.environ, GIT_COMMITTER_DATE="2026-12-12T02:32:32Z"))
+        expected_date = "2026-12-11"
         # Untracked generated notebooks are deliberately excluded.
         (self.root / "notebooks" / "untracked.ipynb").write_text("not json")
         updates = plan_updates(self.root, "2027.1.0", "2026.3.4", "2027-01-02")
@@ -171,6 +174,29 @@ class RepositoryTests(unittest.TestCase):
         for path, content in updates.items():
             path.write_bytes(content.encode("utf-8"))
         self.assertFalse(plan_updates(self.root, "2027.1.0", "2026.3.4", "2027-01-02"))
+
+    def edit(self, timestamp, **identity):
+        path = self.root / self.path
+        path.write_bytes(path.read_bytes() + b"\n")
+        git(self.root, "add", self.path.as_posix())
+        git(self.root, "commit", "-m", "Notebook edit",
+            env=dict(os.environ, GIT_COMMITTER_DATE=timestamp, **identity))
+
+    def test_bot_only_preserves_existing_date(self):
+        self.edit("2026-12-15T12:00:00Z", GIT_AUTHOR_NAME="github-actions[bot]")
+        updates = plan_updates(self.root, "2027.1.0", "2026.3.4", "2027-01-02")
+        self.assertIn("November 2026", updates[self.root / self.path])
+
+    def test_skip_bot_commits_after_human_edit(self):
+        self.edit("2027-01-01T04:30:00Z", GIT_COMMITTER_NAME="GitHub")
+        self.edit("2027-01-02T12:00:00Z", GIT_COMMITTER_NAME="github-actions[bot]")
+        self.edit("2027-01-03T12:00:00Z",
+                  GIT_AUTHOR_EMAIL="123+example[bot]@users.noreply.github.com")
+        self.assertEqual(last_edit_date(self.root, "2026.3.4", self.path), "2026-12-31")
+
+    def test_daylight_saving_time(self):
+        self.edit("2027-07-01T04:30:00Z")
+        self.assertEqual(last_edit_date(self.root, "2026.3.4", self.path), "2027-07-01")
 
     def test_missing_tag_fails(self):
         with self.assertRaises(subprocess.CalledProcessError):
